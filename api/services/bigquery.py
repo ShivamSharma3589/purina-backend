@@ -24,6 +24,8 @@ _FORBIDDEN = re.compile(
     re.I,
 )
 
+_DML_START = re.compile(r"^(merge|insert|update|delete)", re.I)
+
 _NOT_CONFIGURED = "BIGQUERY_PROJECT_ID and BIGQUERY_DATASET must be set"
 
 
@@ -162,6 +164,29 @@ def estimate_bytes(sql: str, params: dict[str, Any] | None = None) -> int:
     client = get_client()
     job = client.query(sql, job_config=_job_config(params, dry_run=True, max_bytes=None))
     return int(job.total_bytes_processed or 0)
+
+
+def execute_dml(
+    sql: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float | None = None,
+) -> int:
+    """Run one MERGE/INSERT/UPDATE/DELETE. The concept upload is the only caller.
+
+    Separate from `query()` on purpose: writes need an explicit door. BigQuery
+    has no multi-statement transaction, so a sequence of calls is not atomic.
+    """
+    body = _LEADING_COMMENTS.sub("", sql, count=1).lstrip()
+    if not _DML_START.match(body):
+        raise ValueError("execute_dml takes a single MERGE, INSERT, UPDATE or DELETE")
+    if ";" in body.rstrip().rstrip(";"):
+        raise ValueError("Only one statement per call")
+
+    client = get_client()
+    job = client.query(sql, job_config=_job_config(params, dry_run=False, max_bytes=None))
+    job.result(timeout=timeout or _cfg()["bigquery_timeout_seconds"])
+    return int(job.num_dml_affected_rows or 0)
 
 
 def ping() -> dict[str, Any]:

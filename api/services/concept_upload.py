@@ -1,20 +1,21 @@
-"""Workbook parsing + Postgres load — port of `app/services/concept_upload.py`.
+"""Workbook parsing + BigQuery load for the concept upload.
 
-Uses the Django ORM for the destination tables; keywordtools.io enrichment is
-intentionally a stub (same as the FastAPI port).
+keywordtools.io enrichment is still a stub, as in the FastAPI original.
+BigQuery has no multi-statement transaction, so the loads below are applied
+in sequence: a failure part-way can leave taxonomy updated and concepts not.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
 import openpyxl
-from django.db import connection, transaction
 
-from ..models import KeywordSignal, KeywordTag, Taxonomy
+from . import bigquery as bq
 
 
 class WorkbookError(ValueError):
@@ -67,7 +68,6 @@ def template_path() -> Path | None:
     return None
 
 
-@transaction.atomic
 def process_upload(*, workbook: IO[bytes], keywordtools_api_key: str | None) -> dict:
     wb = openpyxl.load_workbook(workbook, data_only=True)
     if "Taxonomy" not in wb.sheetnames or "Concepts" not in wb.sheetnames:
@@ -169,86 +169,125 @@ def _parse_concepts(sheet) -> list[_ParsedConcept]:
 
 
 def _load_taxonomy(rows: list[_ParsedTaxonomyRow]) -> None:
-    Taxonomy.objects.all().delete()
-
+    """Replace the tree wholesale, as the Postgres version did."""
     seen: dict[tuple[str, ...], str] = {}
-    bulk: list[Taxonomy] = []
+    nodes: list[dict] = []
     for r in rows:
         for depth in range(1, len(r.path) + 1):
             sub_path = tuple(r.path[:depth])
             if sub_path in seen:
                 continue
             node_id = hashlib.md5("|".join(sub_path).encode()).hexdigest()[:16]
-            parent_id = seen.get(sub_path[:-1]) if depth > 1 else None
             seen[sub_path] = node_id
+            nodes.append({
+                "node_id": node_id,
+                "parent_id": seen.get(sub_path[:-1]) if depth > 1 else None,
+                "level": depth - 1,
+                "label": sub_path[-1],
+                "category_key": r.category_key if depth == len(r.path) else None,
+                "sort_order": depth,
+            })
 
-            is_leaf = depth == len(r.path)
-            bulk.append(
-                Taxonomy(
-                    node_id=node_id,
-                    parent_id=parent_id,
-                    level=depth - 1,
-                    label=sub_path[-1],
-                    category_key=r.category_key if is_leaf else None,
-                    sort_order=depth,
-                )
-            )
-    if bulk:
-        Taxonomy.objects.bulk_create(bulk)
+    bq.execute_dml(f"DELETE FROM {bq.table('taxonomy')} WHERE TRUE")
+    if not nodes:
+        return
+    bq.execute_dml(
+        f"""
+        INSERT INTO {bq.table('taxonomy')}
+            (node_id, parent_id, level, label, category_key, sort_order)
+        SELECT JSON_VALUE(r, '$.node_id'),
+               JSON_VALUE(r, '$.parent_id'),
+               CAST(JSON_VALUE(r, '$.level') AS INT64),
+               JSON_VALUE(r, '$.label'),
+               JSON_VALUE(r, '$.category_key'),
+               CAST(JSON_VALUE(r, '$.sort_order') AS INT64)
+        FROM UNNEST(JSON_QUERY_ARRAY(@rows)) AS r
+        """,
+        {"rows": json.dumps(nodes)},
+    )
 
 
 def _load_concepts(concepts: list[_ParsedConcept]) -> None:
     if not concepts:
         return
 
-    # Upsert signals via a single INSERT ... ON CONFLICT DO UPDATE so we match
-    # the FastAPI behaviour (refresh keyword/category etc. without dropping
-    # historical volume rows).
-    sql = """
-        INSERT INTO keyword_signals (
+    # MERGE rejects duplicate source keys, so the last row for a signal wins.
+    by_id: dict[str, _ParsedConcept] = {c.signal_id: c for c in concepts}
+
+    signal_rows = [
+        {
+            "signal_id": sid,
+            "keyword": c.keyword,
+            "platform": c.platform,
+            "category": c.category,
+            "brand": c.brand,
+            "country": c.country,
+            "intent_stage": c.intent_stage,
+            "momentum": c.momentum,
+            "related_terms": c.related_terms,
+        }
+        for sid, c in by_id.items()
+    ]
+    bq.execute_dml(
+        f"""
+        MERGE {bq.table('keyword_signals')} T
+        USING (
+            SELECT JSON_VALUE(r, '$.signal_id')            AS signal_id,
+                   JSON_VALUE(r, '$.keyword')              AS keyword,
+                   JSON_VALUE(r, '$.platform')             AS platform,
+                   JSON_VALUE(r, '$.category')             AS category,
+                   JSON_VALUE(r, '$.brand')                AS brand,
+                   JSON_VALUE(r, '$.country')              AS country,
+                   JSON_VALUE(r, '$.intent_stage')         AS intent_stage,
+                   JSON_VALUE(r, '$.momentum')             AS momentum,
+                   JSON_VALUE_ARRAY(r, '$.related_terms')  AS related_terms
+            FROM UNNEST(JSON_QUERY_ARRAY(@rows)) AS r
+        ) S
+        ON T.signal_id = S.signal_id
+        WHEN MATCHED THEN UPDATE SET
+            keyword       = S.keyword,
+            platform      = S.platform,
+            category      = S.category,
+            brand         = S.brand,
+            country       = S.country,
+            intent_stage  = S.intent_stage,
+            momentum      = S.momentum,
+            related_terms = S.related_terms
+        WHEN NOT MATCHED THEN INSERT (
             signal_id, keyword, platform, category, brand, country,
             intent_stage, momentum, volume_current, delta_pct, related_terms
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (signal_id) DO UPDATE SET
-            keyword       = EXCLUDED.keyword,
-            platform      = EXCLUDED.platform,
-            category      = EXCLUDED.category,
-            brand         = EXCLUDED.brand,
-            country       = EXCLUDED.country,
-            intent_stage  = EXCLUDED.intent_stage,
-            momentum      = EXCLUDED.momentum,
-            related_terms = EXCLUDED.related_terms
-    """
-    payload = [
-        (
-            c.signal_id, c.keyword, c.platform, c.category, c.brand, c.country,
-            c.intent_stage, c.momentum, 0, 0.0, c.related_terms or None,
+        ) VALUES (
+            S.signal_id, S.keyword, S.platform, S.category, S.brand, S.country,
+            S.intent_stage, S.momentum, 0, 0.0, S.related_terms
         )
-        for c in concepts
-    ]
-    with connection.cursor() as cur:
-        cur.executemany(sql, payload)
+        """,
+        {"rows": json.dumps(signal_rows)},
+    )
 
-    signal_ids = [c.signal_id for c in concepts]
-    KeywordTag.objects.filter(signal_id__in=signal_ids).delete()
-    tag_rows = [
-        KeywordTag(signal_id=c.signal_id, dimension=k, value=v)
+    # Tags come from every parsed row, not just the deduped ones, so two rows
+    # for one signal still contribute both their tag values — as before.
+    seen_tags = {
+        (c.signal_id, k, v)
         for c in concepts
         for k, v in c.extras.items()
+    }
+    tag_rows = [
+        {"signal_id": sid, "dimension": k, "value": v}
+        for sid, k, v in sorted(seen_tags)
     ]
-    if tag_rows:
-        KeywordTag.objects.bulk_create(tag_rows, ignore_conflicts=True)
-
-
-def _bulk_insert_monthly(rows: list[dict]) -> None:
-    """Helper for the (to-be-ported) keywordtools enrichment path."""
-    if not rows:
+    bq.execute_dml(
+        f"DELETE FROM {bq.table('keyword_tags')} WHERE signal_id IN UNNEST(@ids)",
+        {"ids": list(by_id)},
+    )
+    if not tag_rows:
         return
-    sql = """
-        INSERT INTO keyword_monthly (signal_id, month_start, volume)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (signal_id, month_start) DO UPDATE SET volume = EXCLUDED.volume
-    """
-    payload = [(r["signal_id"], r["month_start"], r["volume"]) for r in rows]
-    with connection.cursor() as cur:
-        cur.executemany(sql, payload)
+    bq.execute_dml(
+        f"""
+        INSERT INTO {bq.table('keyword_tags')} (signal_id, dimension, value)
+        SELECT JSON_VALUE(r, '$.signal_id'),
+               JSON_VALUE(r, '$.dimension'),
+               JSON_VALUE(r, '$.value')
+        FROM UNNEST(JSON_QUERY_ARRAY(@rows)) AS r
+        """,
+        {"rows": json.dumps(tag_rows)},
+    )

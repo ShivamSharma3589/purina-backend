@@ -5,13 +5,14 @@ import json
 from typing import Any
 
 from django.conf import settings
-from django.db import connection
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.exceptions import APIException, ParseError
 from rest_framework.response import Response
 
 from ..serializers import ChatRequestSerializer
+from ..services import bigquery as bq
+from ..services.periods import window
 
 
 SYSTEM_PROMPT = (
@@ -139,49 +140,53 @@ def _build_context(period: int, filters: dict[str, list[str]]) -> str:
 
 
 def _chat_signals(period: int, filters: dict[str, list[str]]) -> list[dict]:
+    current_from, prior_from = window(period)
+    params: dict[str, object] = {
+        "current_from": current_from,
+        "prior_from": prior_from,
+    }
+
     where: list[str] = []
-    params: list[object] = [period, period, period]
-    for col, key in [
+    for column, key in [
         ("platform", "platform"), ("country", "market"), ("intent_stage", "intent"),
         ("momentum", "momentum"), ("brand", "brand"), ("category", "category"),
     ]:
-        vals = filters.get(key) or []
-        if vals:
-            where.append(f"s.{col} = ANY(%s)")
-            params.append(list(vals))
+        values = [v for v in (filters.get(key) or []) if v]
+        if values:
+            where.append(f"s.{column} IN UNNEST(@{key})")
+            params[key] = values
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
     sql = f"""
         WITH
         period AS (
-            SELECT signal_id, SUM(volume)::BIGINT AS total_volume, AVG(volume) AS avg_volume
-            FROM keyword_monthly
-            WHERE month_start >= date_trunc('month', current_date - make_interval(months => %s))
+            SELECT signal_id, SUM(volume) AS total_volume, AVG(volume) AS avg_volume
+            FROM {bq.table('keyword_monthly')}
+            WHERE month_start >= @current_from
             GROUP BY signal_id
         ),
         prior AS (
             SELECT signal_id, AVG(volume) AS avg_volume
-            FROM keyword_monthly
-            WHERE month_start <  date_trunc('month', current_date - make_interval(months => %s))
-              AND month_start >= date_trunc('month', current_date - make_interval(months => (%s * 2)))
+            FROM {bq.table('keyword_monthly')}
+            WHERE month_start <  @current_from
+              AND month_start >= @prior_from
             GROUP BY signal_id
         )
         SELECT s.keyword, s.platform, s.category, s.brand, s.country,
-               s.intent_stage AS "intentStage", s.momentum,
+               s.intent_stage AS intentStage, s.momentum,
                COALESCE(p.total_volume, s.volume_current) AS volume,
-               ROUND(CASE
-                   WHEN COALESCE(pr.avg_volume, 0) > 0
-                   THEN ((COALESCE(p.avg_volume, 0) - pr.avg_volume) / pr.avg_volume * 100)::numeric
-                   ELSE s.delta_pct::numeric
-               END, 1)::float AS delta
-        FROM keyword_signals s
+               ROUND(
+                   CASE
+                       WHEN COALESCE(pr.avg_volume, 0) > 0
+                       THEN (COALESCE(p.avg_volume, 0) - pr.avg_volume) / pr.avg_volume * 100
+                       ELSE s.delta_pct
+                   END, 1
+               ) AS delta
+        FROM {bq.table('keyword_signals')} s
         LEFT JOIN period p  ON p.signal_id  = s.signal_id
         LEFT JOIN prior  pr ON pr.signal_id = s.signal_id
         {where_sql}
         ORDER BY volume DESC NULLS LAST
         LIMIT 100
     """
-    with connection.cursor() as cur:
-        cur.execute(sql, params)
-        cols = [c.name for c in cur.description]
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
+    return bq.query(sql, params)

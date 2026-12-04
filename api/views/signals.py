@@ -1,10 +1,12 @@
+"""GET /api/signals — keyword signals with period volume, delta and tags."""
 from __future__ import annotations
 
-from django.db import connection
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
 from ..cache import cached
+from ..services import bigquery as bq
+from ..services.periods import clamp_int, window
 
 _FILTER_COLUMNS = {
     "platform": "platform",
@@ -16,73 +18,67 @@ _FILTER_COLUMNS = {
 }
 
 
-def _int(value: str | None, default: int, lo: int, hi: int) -> int:
-    try:
-        v = int(value) if value is not None else default
-    except (TypeError, ValueError):
-        v = default
-    return max(lo, min(hi, v))
-
-
 @api_view(["GET"])
 @cached("api_signals")
 def api_signals(request):
-    months = _int(request.query_params.get("months"), 1, 1, 24)
-    limit = _int(request.query_params.get("limit"), 500, 1, 2000)
-    offset = _int(request.query_params.get("offset"), 0, 0, 10_000_000)
+    months = clamp_int(request.query_params.get("months"), 1, 1, 24)
+    limit = clamp_int(request.query_params.get("limit"), 500, 1, 2000)
+    offset = clamp_int(request.query_params.get("offset"), 0, 0, 10_000_000)
     trends = (request.query_params.get("trends") or "0") == "1"
 
+    current_from, prior_from = window(months)
+    params: dict[str, object] = {
+        "current_from": current_from,
+        "prior_from": prior_from,
+        "limit": limit,
+        "offset": offset,
+    }
+
     where_parts: list[str] = []
-    extra_params: list[object] = []
     for query_key, column in _FILTER_COLUMNS.items():
-        val = request.query_params.get(query_key)
-        if val:
-            where_parts.append(f"s.{column} = %s")
-            extra_params.append(val)
+        value = request.query_params.get(query_key)
+        if value:
+            where_parts.append(f"s.{column} = @{query_key}")
+            params[query_key] = value
     where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
-    trend_select = (
-        "ARRAY_AGG(w.volume ORDER BY w.month_start) AS trend"
-        if trends else "ARRAY[]::BIGINT[] AS trend"
-    )
+    # The sparkline always covers at least 12 months, whatever the window.
+    trend_cte = ""
     trend_join = ""
-    trend_join_params: list[object] = []
+    trend_select = "CAST(NULL AS ARRAY<INT64>) AS trend"
     if trends:
-        trend_join = """
-            LEFT JOIN keyword_monthly w
-              ON w.signal_id = s.signal_id
-             AND w.month_start >= date_trunc(
-                 'month', current_date - make_interval(months => GREATEST(%s, 12))
-             )
-        """
-        trend_join_params = [months]
-
-    tags_cte = """
-        tags_cte AS (
+        params["trend_from"] = window(max(months, 12))[0]
+        trend_cte = f"""
+        trend AS (
             SELECT signal_id,
-                   jsonb_object_agg(dimension, value) AS tags
-            FROM keyword_tags
+                   ARRAY_AGG(volume IGNORE NULLS ORDER BY month_start) AS trend
+            FROM {bq.table('keyword_monthly')}
+            WHERE month_start >= @trend_from
             GROUP BY signal_id
-        ),
-    """
+        ),"""
+        trend_join = "LEFT JOIN trend t ON t.signal_id = s.signal_id"
+        trend_select = "t.trend AS trend"
 
     sql = f"""
-        WITH
-        {tags_cte}
+        WITH{trend_cte}
+        tags_agg AS (
+            SELECT signal_id, ARRAY_AGG(STRUCT(dimension, value)) AS tags
+            FROM {bq.table('keyword_tags')}
+            GROUP BY signal_id
+        ),
         period AS (
             SELECT signal_id,
-                   SUM(volume)::BIGINT AS total_volume,
-                   AVG(volume)         AS avg_volume
-            FROM keyword_monthly
-            WHERE month_start >= date_trunc('month', current_date - make_interval(months => %s))
+                   SUM(volume) AS total_volume,
+                   AVG(volume) AS avg_volume
+            FROM {bq.table('keyword_monthly')}
+            WHERE month_start >= @current_from
             GROUP BY signal_id
         ),
         prior AS (
-            SELECT signal_id,
-                   AVG(volume) AS avg_volume
-            FROM keyword_monthly
-            WHERE month_start <  date_trunc('month', current_date - make_interval(months => %s))
-              AND month_start >= date_trunc('month', current_date - make_interval(months => (%s * 2)))
+            SELECT signal_id, AVG(volume) AS avg_volume
+            FROM {bq.table('keyword_monthly')}
+            WHERE month_start <  @current_from
+              AND month_start >= @prior_from
             GROUP BY signal_id
         )
         SELECT
@@ -92,49 +88,44 @@ def api_signals(request):
             s.category,
             s.brand,
             s.country,
-            s.intent_stage AS "intentStage",
+            s.intent_stage AS intentStage,
             s.momentum,
             COALESCE(p.total_volume, s.volume_current) AS volume,
             ROUND(
                 CASE
                     WHEN COALESCE(pr.avg_volume, 0) > 0
-                    THEN ((COALESCE(p.avg_volume, 0) - pr.avg_volume) / pr.avg_volume * 100)::numeric
-                    ELSE s.delta_pct::numeric
+                    THEN (COALESCE(p.avg_volume, 0) - pr.avg_volume) / pr.avg_volume * 100
+                    ELSE s.delta_pct
                 END, 1
-            )::float AS delta,
-            COALESCE(s.related_terms, ARRAY[]::TEXT[]) AS "relatedTerms",
+            ) AS delta,
+            s.related_terms AS relatedTerms,
             {trend_select},
-            COALESCE(t_agg.tags, '{{}}'::jsonb) AS tags
-        FROM keyword_signals s
-        LEFT JOIN period  p   ON p.signal_id  = s.signal_id
-        LEFT JOIN prior   pr  ON pr.signal_id = s.signal_id
-        LEFT JOIN tags_cte t_agg ON t_agg.signal_id = s.signal_id
+            g.tags AS tags
+        FROM {bq.table('keyword_signals')} s
+        LEFT JOIN period   p  ON p.signal_id  = s.signal_id
+        LEFT JOIN prior    pr ON pr.signal_id = s.signal_id
+        LEFT JOIN tags_agg g  ON g.signal_id  = s.signal_id
         {trend_join}
         {where_sql}
-        GROUP BY
-            s.signal_id, s.keyword, s.platform, s.category, s.brand,
-            s.country, s.intent_stage, s.momentum, s.volume_current,
-            s.delta_pct, s.related_terms, p.total_volume, p.avg_volume,
-            pr.avg_volume, t_agg.tags
         ORDER BY volume DESC NULLS LAST
-        LIMIT %s OFFSET %s
+        LIMIT @limit OFFSET @offset
     """
 
-    # Parameter order must match the placeholders top-to-bottom.
-    params: list[object] = [months, months, months, *trend_join_params, *extra_params, limit, offset]
-
-    with connection.cursor() as cur:
-        cur.execute(sql, params)
-        cols = [c.name for c in cur.description]
-        signals = [dict(zip(cols, row)) for row in cur.fetchall()]
-
-    for s in signals:
-        s.setdefault("trend", [])
-        s.setdefault("relatedTerms", [])
-        s.setdefault("tags", {})
-
+    signals = [_shape(row) for row in bq.query(sql, params)]
     return Response({
-        "source": "postgres",
+        "source": "bigquery",
         "signals": signals,
         "page": {"limit": limit, "offset": offset, "returned": len(signals)},
     })
+
+
+def _shape(row: dict) -> dict:
+    """Arrays and the tag structs become what the SPA expects."""
+    row["relatedTerms"] = list(row.get("relatedTerms") or [])
+    row["trend"] = [int(v) for v in (row.get("trend") or [])]
+    row["tags"] = {
+        t["dimension"]: t["value"]
+        for t in (row.get("tags") or [])
+        if t.get("dimension") is not None
+    }
+    return row
