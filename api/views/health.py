@@ -4,10 +4,11 @@ from __future__ import annotations
 from django.conf import settings
 from django.db import connection
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from ..cache import cache_stats
-from ..permissions import AllowAny
+from ..services import bigquery as bq
 
 _COUNTED = [
     "keyword_signals",
@@ -22,8 +23,12 @@ _COUNTED = [
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def health(request):
-    cfg = settings.CIM_SETTINGS
-    return Response({"status": "ok", "env": cfg["APP_ENV"], "database_url_set": True})
+    """Liveness. Touches nothing, so an orchestrator can poll it cheaply."""
+    return Response({
+        "status": "ok",
+        "env": settings.CIM_SETTINGS["app_env"],
+        "database_url_set": bool(settings.DATABASES["default"].get("NAME")),
+    })
 
 
 @api_view(["GET"])
@@ -40,6 +45,7 @@ def api_health_detail(request):
     return Response({
         "status": "ok",
         "database": True,
+        "bigquery": bq.ping(),
         "cache": cache_stats(),
         "tables": tables,
     })
@@ -48,5 +54,4 @@ def api_health_detail(request):
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def features(request):
-    cfg = settings.CIM_SETTINGS
-    return Response({"chat": bool(cfg["ANTHROPIC_API_KEY"])})
+    return Response({"chat": bool(settings.CIM_SETTINGS["anthropic_api_key"])})

@@ -1,210 +1,135 @@
+"""BFF OAuth endpoints — the only way a browser signs in.
+
+The SPA never handles a token: Google redirects back to `callback`, which
+resolves the identity to an `authorized_users` row and stores a signed session
+cookie. From then on the SPA reads `GET /api/me` to know who it is talking as.
+Failures bounce back to the SPA with `?error=<code>`, which `LoginScreen`
+turns into a readable message.
+"""
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from urllib.parse import urlencode, urlparse
 
 from authlib.integrations.django_client import OAuth
 from authlib.integrations.base_client import OAuthError
 from django.conf import settings
-from django.db import IntegrityError
 from django.http import HttpResponseRedirect
-from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.exceptions import APIException, NotFound
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-
-from ..models import AuthorizedUser
-from ..permissions import AllowAny
-
+from ..services.users import link_google_sub, lookup_user, provision_owner
 
 logger = logging.getLogger("cim")
 
-
-def _safe_next(path: str | None) -> str:
-    """Return a same-origin path safe to use as a redirect target.
-
-    Rejects absolute URLs, protocol-relative URLs (`//host/...`), and anything
-    that doesn't start with a single `/`. Prevents open-redirect abuse via the
-    `?next=` query parameter.
-    """
-    if not path:
-        return "/"
-    # Reject protocol-relative and absolute URLs outright.
-    if path.startswith("//") or "://" in path:
-        return "/"
-    parsed = urlparse(path)
-    if parsed.scheme or parsed.netloc:
-        return "/"
-    if not path.startswith("/"):
-        return "/"
-    return path
-
-
-def _login_error_redirect(error: str, description: str | None = None) -> HttpResponseRedirect:
-    """Redirect the browser back to the frontend login page with an error code
-    in the query string, so LoginScreen can surface it to the user."""
-    cfg = settings.CIM_SETTINGS
-    params = {"error": error}
-    if description:
-        params["error_description"] = description
-    return HttpResponseRedirect(
-        cfg["frontend_base_url"].rstrip("/") + "/?" + urlencode(params)
-    )
+PROVIDER = "google"
+_GOOGLE_METADATA_URL = "https://accounts.google.com/.well-known/openid-configuration"
 
 _oauth: OAuth | None = None
 
 
-def _get_oauth() -> OAuth:
-    """Returns the global OAuth instance, initializing it if necessary."""
+def _client(provider: str):
+    """The Authlib client for `provider`, or None if it isn't configured."""
     global _oauth
-    if _oauth is not None:
-        return _oauth
-
-    cfg = settings.CIM_SETTINGS
-    logger.info("Configuring OAuth clients")
-
-    oauth = OAuth()
-    client_id = cfg.get("google_oauth_client_id")
-    client_secret = cfg.get("google_oauth_client_secret")
-    if client_id and client_secret:
-        oauth.register(
-            name="google",
-            client_id=client_id,
-            client_secret=client_secret,
-            server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-            client_kwargs={"scope": "openid email profile"},
-        )
-    else:
-        logger.warning(
-            "Google OAuth not registered: missing client_id or client_secret"
-        )
-    _oauth = oauth
-    return _oauth
+    if provider != PROVIDER:
+        return None
+    if _oauth is None:
+        cfg = settings.CIM_SETTINGS
+        _oauth = OAuth()
+        if cfg["google_oauth_client_id"] and cfg["google_oauth_client_secret"]:
+            _oauth.register(
+                name=PROVIDER,
+                client_id=cfg["google_oauth_client_id"],
+                client_secret=cfg["google_oauth_client_secret"],
+                server_metadata_url=_GOOGLE_METADATA_URL,
+                client_kwargs={"scope": "openid email profile"},
+            )
+        else:
+            logger.warning("Google OAuth not configured: missing client id/secret")
+    return _oauth.create_client(PROVIDER)
 
 
-def _client_or_404(provider: str):
-    if provider != "google":
-        raise NotFound(f"OAuth provider '{provider}' is not configured")
-    client = _get_oauth().create_client(provider)
-    if client is None:
-        raise NotFound(f"OAuth provider '{provider}' is not configured")
-    return client
+def _safe_next(path: str | None) -> str:
+    """Same-origin path only — closes the open redirect via `?next=`."""
+    if not path or not path.startswith("/") or path.startswith("//"):
+        return "/"
+    parsed = urlparse(path)
+    return "/" if parsed.scheme or parsed.netloc else path
 
 
-def _callback_url(provider: str) -> str:
-    cfg = settings.CIM_SETTINGS
-    return cfg["api_base_url"].rstrip("/") + f"/auth/callback/{provider}"
-
-
-class _OAuthFailure(APIException):
-    status_code = status.HTTP_401_UNAUTHORIZED
-    default_detail = "OAuth authentication failed!"
+def _to_frontend(path: str = "/", **params: str) -> HttpResponseRedirect:
+    url = settings.CIM_SETTINGS["frontend_base_url"].rstrip("/") + path
+    if params:
+        url += ("&" if "?" in url else "?") + urlencode(params)
+    return HttpResponseRedirect(url)
 
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def login(request, provider: str):
-    """Initiates the OAuth login flow for the specified provider."""
+    """Start the OAuth flow and remember where to land afterwards."""
+    client = _client(provider)
+    if client is None:
+        return _to_frontend(error="provider_not_configured")
+
+    request.session["post_login_redirect"] = _safe_next(request.query_params.get("next"))
+    callback_url = (
+        settings.CIM_SETTINGS["api_base_url"].rstrip("/") + f"/auth/callback/{provider}"
+    )
     try:
-        client = _client_or_404(provider)
-        # Store the next path in session to redirect after login, validated
-        # to a same-origin path so ?next= cannot be used for open redirects.
-        next_path = _safe_next(request.query_params.get("next"))
-        request.session["post_login_redirect"] = next_path
-        callback_url = _callback_url(provider)
         return client.authorize_redirect(request, callback_url)
-    except NotFound as exc:
-        return _login_error_redirect("provider_not_configured", str(exc))
     except Exception:
-        logger.exception("OAuth login failed for provider %r", provider)
-        return _login_error_redirect("server_error", "Unable to start sign-in")
+        logger.exception("Could not start sign-in with %s", provider)
+        return _to_frontend(error="server_error")
+
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def callback(request, provider: str):
-    """Handles the OAuth callback for the specified provider."""
-    try:
-        client = _client_or_404(provider)
-    except NotFound as exc:
-        return _login_error_redirect("provider_not_configured", str(exc))
+    """Exchange the OAuth code, then open a session for an authorised user."""
+    client = _client(provider)
+    if client is None:
+        return _to_frontend(error="provider_not_configured")
 
-    cfg = settings.CIM_SETTINGS
     try:
         token = client.authorize_access_token(request)
     except OAuthError as exc:
         logger.warning("OAuth error on callback: %s", exc.error)
-        return _login_error_redirect("oauth_error", f"OAuth error: {exc.error}")
+        return _to_frontend(error="oauth_error")
 
-    # Get user info from the token or the provider's userinfo endpoint
-    userinfo = token.get("userinfo") or {}
-    if not userinfo and "id_token" in token:
-        userinfo = client.userinfo(token=token)
+    userinfo = token.get("userinfo")
+    if not userinfo:
+        try:
+            userinfo = client.userinfo(token=token)
+        except Exception:
+            logger.exception("Could not read userinfo from %s", provider)
+            return _to_frontend(error="oauth_error")
 
     sub = userinfo.get("sub")
     email = (userinfo.get("email") or "").lower() or None
-    name = userinfo.get("name")
     if not sub or not email:
-        return _login_error_redirect(
-            "missing_claims",
-            "OAuth provider did not return required claims (sub, email)",
-        )
+        return _to_frontend(error="missing_claims")
 
-    rec = AuthorizedUser.objects.filter(google_sub=sub).first()
-    if rec is None:
-        rec = AuthorizedUser.objects.filter(email=email).first()
+    name = userinfo.get("name")
+    record = lookup_user(sub=sub, email=email) or provision_owner(email=email, name=name)
+    if record is None:
+        logger.info("Rejected sign-in for unauthorised %s", email)
+        return _to_frontend(error="unauthorized")
+    if not link_google_sub(record, sub):
+        return _to_frontend(error="account_conflict")
 
-    if rec is None:
-        # Auto-provisioning requires BOTH: not in production AND an explicit
-        # opt-in flag. Never derive privileges from APP_ENV alone.
-        if not cfg["allow_auto_provision_owner"] or cfg["is_production"]:
-            return _login_error_redirect(
-                "unauthorized",
-                f"{email} is not authorised to access this dashboard",
-            )
-        rec = AuthorizedUser.objects.create(
-            email=email,
-            name=name,
-            role="owner",
-            markets=[],
-            brands=[],
-            created_at=datetime.now(timezone.utc),
-        )
-
-    # Link the Google `sub` to this record on first sign-in. Guard against
-    # the `google_sub` unique constraint colliding with another account that
-    # happens to share the email — this happens if an admin pre-provisioned
-    # the user by email and a different Google identity later signs in.
-    update_fields: list[str] = []
-    if not rec.google_sub:
-        rec.google_sub = sub
-        update_fields.append("google_sub")
-        if not rec.identity_provider:
-            rec.identity_provider = "google"
-            update_fields.append("identity_provider")
-    if update_fields:
-        try:
-            rec.save(update_fields=update_fields)
-        except IntegrityError:
-            logger.warning(
-                "google_sub collision linking %s to sub=%s", email, sub
-            )
-            return _login_error_redirect(
-                "account_conflict",
-                "This Google account is already linked to a different user.",
-            )
-
+    # New key for the newly-authenticated session: a cookie an attacker
+    # planted in the browser before sign-in does not carry over.
+    request.session.cycle_key()
     request.session["user"] = {
         "provider": provider,
         "sub": sub,
-        "email": rec.email,
-        "name": rec.name or name or email,
-        "role": rec.role,
+        "email": record.email,
+        "name": record.name or name or record.email,
+        "role": record.role,
     }
-
-    landing = _safe_next(request.session.pop("post_login_redirect", "/"))
-    return HttpResponseRedirect(cfg["frontend_base_url"].rstrip("/") + landing)
+    return _to_frontend(_safe_next(request.session.pop("post_login_redirect", "/")))
 
 
 @api_view(["POST"])
@@ -212,12 +137,3 @@ def callback(request, provider: str):
 def logout(request):
     request.session.flush()
     return Response({"ok": True})
-
-
-@api_view(["GET"])
-@permission_classes([AllowAny])
-def session_view(request):
-    user = request.session.get("user")
-    if not user:
-        return Response({"authenticated": False})
-    return Response({"authenticated": True, "user": user})

@@ -74,14 +74,17 @@ STATIC_URL = "/static/"
 
 
 # ── Sessions ──────────────────────────────────────────────────────
-SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
-SESSION_COOKIE_NAME = os.environ.get("SESSION_COOKIE_NAME", "")
+# Server-side sessions: the cookie holds only a key, so logout (and an
+# admin deleting the row) revokes a session immediately.
+SESSION_ENGINE = "django.contrib.sessions.backends.db"
+SESSION_COOKIE_NAME = os.environ.get("SESSION_COOKIE_NAME") or "cim_session"
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 SESSION_COOKIE_SECURE = IS_PRODUCTION
 SESSION_COOKIE_AGE = int(os.environ.get("SESSION_MAX_AGE_SECONDS", 8 * 60 * 60))
 
 
+# Sign-in goes through the BFF OAuth flow, never django.contrib.auth.
 AUTHENTICATION_BACKENDS: list[str] = []
 
 
@@ -89,16 +92,26 @@ AUTHENTICATION_BACKENDS: list[str] = []
 CORS_ALLOWED_ORIGINS = get_env_csv("CORS_ORIGINS", "http://localhost:5173")
 CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_METHODS = ["GET", "POST", "DELETE", "OPTIONS"]
-CORS_ALLOW_HEADERS = ["authorization", "content-type"]
+CORS_ALLOW_HEADERS = ["content-type", "x-csrftoken"]
+
+
+# ── CSRF ──────────────────────────────────────────────────────────
+# DRF marks its views csrf_exempt, so the check itself lives in
+# `api.authentication.SessionAuthentication`. These settings only shape the
+# token cookie: the SPA reads it and echoes it back in `X-CSRFToken`.
+CSRF_COOKIE_HTTPONLY = False
+CSRF_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SECURE = IS_PRODUCTION
+CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 
 
 # ── DRF ───────────────────────────────────────────────────────────
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
-        "api.authentication.SessionOrBearerAuthentication",
+        "api.authentication.SessionAuthentication",
     ],
     "DEFAULT_PERMISSION_CLASSES": [
-        "api.permissions.IsAuthenticatedUser",
+        "rest_framework.permissions.IsAuthenticated",
     ],
     "UNAUTHENTICATED_USER": None,
     "DEFAULT_RENDERER_CLASSES": [
@@ -109,34 +122,27 @@ REST_FRAMEWORK = {
 
 
 # ── App-specific configuration ────────────────────────────────────
-# `google_client_ids` is the *list* of accepted audiences for ID-token
-# verification (Bearer path). `google_oauth_client_id` is the *single* string
-# passed to authlib as the OAuth client_id. If the singular env var is not
-# set, fall back to the first entry of the list so both paths keep working.
-_google_client_ids = get_env_csv("GOOGLE_CLIENT_IDS")
-_google_oauth_client_id = (
-    os.environ.get("GOOGLE_OAUTH_CLIENT_ID")
-    or (_google_client_ids[0] if _google_client_ids else None)
-)
-
 CIM_SETTINGS = {
     "app_env": APP_ENV,
     "is_production": IS_PRODUCTION,
     "cache_ttl": int(os.environ.get("CACHE_TTL", 300)),
     "frontend_base_url": os.environ.get("FRONTEND_BASE_URL", "http://localhost:5173"),
     "api_base_url": os.environ.get("API_BASE_URL", "http://localhost:8000"),
-    "google_client_ids": _google_client_ids,
-    "okta_issuer": os.environ.get("OKTA_ISSUER") or None,
-    "okta_audience": os.environ.get("OKTA_AUDIENCE", "api://default"),
-    "google_oauth_client_id": _google_oauth_client_id,
+    "google_oauth_client_id": os.environ.get("GOOGLE_OAUTH_CLIENT_ID") or None,
     "google_oauth_client_secret": os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET") or None,
     "keywordtools_api_key": os.environ.get("KEYWORDTOOLS_API_KEY") or None,
     "anthropic_api_key": os.environ.get("ANTHROPIC_API_KEY") or None,
-    # Explicit opt-in required to auto-provision the first Google sign-in
-    # as an owner OR to accept the synthetic dev user in the auth layer.
-    # Both default to False so a mis-set APP_ENV cannot silently become a
-    # privilege-escalation path. Developers must set ALLOW_DEV_AUTH=true
-    # in their local .env to keep the synthetic dev fallback.
+    "bigquery_project_id": os.environ.get("BIGQUERY_PROJECT_ID") or None,
+    "bigquery_dataset": os.environ.get("BIGQUERY_DATASET") or None,
+    "bigquery_location": os.environ.get("BIGQUERY_LOCATION") or None,
+    "bigquery_max_bytes_billed": int(
+        os.environ.get("BIGQUERY_MAX_BYTES_BILLED", 5 * 1024**3)
+    ),
+    "bigquery_timeout_seconds": float(
+        os.environ.get("BIGQUERY_TIMEOUT_SECONDS", 30)
+    ),
+    # Both default to False, so a mis-set APP_ENV alone can never become a
+    # privilege-escalation path. See `api/services/users.py`.
     "allow_dev_auth": get_env_bool("ALLOW_DEV_AUTH", False),
     "allow_auto_provision_owner": get_env_bool("ALLOW_AUTO_PROVISION_OWNER", False),
 }

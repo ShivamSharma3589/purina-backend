@@ -1,15 +1,15 @@
-"""User management endpoints."""
+"""User endpoints: the caller's own profile, and owner/admin user management."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
+from django.db import transaction
+from django.views.decorators.csrf import ensure_csrf_cookie
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import ParseError
 from rest_framework.response import Response
 
 from ..models import AuthorizedUser
-from ..permissions import IsAdmin, IsAuthenticatedUser
+from ..permissions import IsAdmin
 from ..serializers import UserCreateSerializer, UserOutSerializer
 
 
@@ -25,44 +25,59 @@ def _serialize(rec: AuthorizedUser) -> dict:
     }
 
 
+@ensure_csrf_cookie
 @api_view(["GET"])
-@permission_classes([IsAuthenticatedUser])
 def current_user(request):
-    rec = getattr(request.user, "record", None)
-    if rec is None:
-        raise PermissionDenied("Not authorised")
-    return Response(UserOutSerializer(_serialize(rec)).data)
+    """The signed-in user's own profile — drives the SPA's access scoping."""
+    return Response(UserOutSerializer(_serialize(request.user.record)).data)
 
 
 @api_view(["GET", "POST", "DELETE"])
 @permission_classes([IsAdmin])
 def users_collection(request):
     if request.method == "GET":
-        qs = AuthorizedUser.objects.order_by("role", "email")
-        return Response([UserOutSerializer(_serialize(r)).data for r in qs])
+        users = AuthorizedUser.objects.order_by("role", "email")
+        return Response([UserOutSerializer(_serialize(u)).data for u in users])
 
     if request.method == "POST":
         payload = UserCreateSerializer(data=request.data)
-        
         payload.is_valid(raise_exception=True)
-        email = payload.validated_data["email"].lower()
+        data = payload.validated_data
+        email = data["email"].lower()
         if AuthorizedUser.objects.filter(email=email).exists():
-            return Response({"detail": "User already exists"}, status=status.HTTP_409_CONFLICT)
+            return Response(
+                {"detail": "User already exists"}, status=status.HTTP_409_CONFLICT
+            )
         rec = AuthorizedUser.objects.create(
             email=email,
-            name=payload.validated_data.get("name") or "",
-            role=payload.validated_data["role"],
-            markets=payload.validated_data["markets"],
-            brands=payload.validated_data["brands"],
-            created_at=datetime.now(timezone.utc),
+            name=data.get("name") or "",
+            role=data["role"],
+            markets=data["markets"],
+            brands=data["brands"],
         )
-        return Response(UserOutSerializer(_serialize(rec)).data, status=status.HTTP_201_CREATED)
+        return Response(
+            UserOutSerializer(_serialize(rec)).data, status=status.HTTP_201_CREATED
+        )
 
-    # DELETE — email comes from query string for parity with FastAPI.
+    # DELETE — the target email comes from the query string.
     email = (request.query_params.get("email") or "").strip().lower()
-    if len(email) < 3:
-        raise NotFound("email is required")
-    rec = AuthorizedUser.objects.filter(email=email).first()
-    if rec:
-        rec.delete()
+    if not email:
+        raise ParseError("email is required")
+    with transaction.atomic():
+        target = AuthorizedUser.objects.filter(email=email).first()
+        if target is None:
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        # Locking every owner row serialises concurrent deletes, so two
+        # admins cannot each remove "not the last" owner at the same time.
+        owner_pks = list(
+            AuthorizedUser.objects.select_for_update()
+            .filter(role="owner")
+            .values_list("pk", flat=True)
+        )
+        if target.pk in owner_pks and len(owner_pks) == 1:
+            return Response(
+                {"detail": "Cannot delete the last owner"},
+                status=status.HTTP_409_CONFLICT,
+            )
+        target.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)

@@ -24,7 +24,6 @@ urlpatterns = [
     path("auth/login/<str:provider>", auth_views.login),
     path("auth/callback/<str:provider>", auth_views.callback),
     path("auth/logout", auth_views.logout),
-    path("auth/session", auth_views.session_view),
 
     # Users
     path("api/me", users.current_user),
