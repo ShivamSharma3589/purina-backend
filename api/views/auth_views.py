@@ -83,7 +83,10 @@ def login(request, provider: str):
         settings.CIM_SETTINGS["api_base_url"].rstrip("/") + f"/auth/callback/{provider}"
     )
     try:
-        return client.authorize_redirect(request, callback_url)
+        # Always show the account chooser: signing out here does not end the
+        # Google session, so without this a second sign-in is silent — and on
+        # a shared machine it would hand the next person this account.
+        return client.authorize_redirect(request, callback_url, prompt="select_account")
     except Exception:
         logger.exception("Could not start sign-in with %s", provider)
         return _to_frontend(next_path, error="server_error")
