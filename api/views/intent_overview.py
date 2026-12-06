@@ -10,13 +10,19 @@ from ..cache import cached
 from ..services import bigquery as bq
 from ..services.brands import canonical_brand, nestle_brands
 from ..services.forecast import add_months, linear_forecast
+from ..services.scope import scope_clauses
 
 _ALL = ("all", "nestle", "")
 
 
-def _country_brand_where(country: str, brand: str) -> tuple[str, dict[str, object]]:
+def _country_brand_where(country: str, brand: str, user) -> tuple[str, dict[str, object]]:
     conds: list[str] = []
     params: dict[str, object] = {}
+    scope_sql, scope_params = scope_clauses(
+        user, brand_column="s.brand", country_column="s.country"
+    )
+    conds += scope_sql
+    params.update(scope_params)
     if country and country.lower() != "all":
         conds.append("s.country = @country")
         params["country"] = country
@@ -32,7 +38,7 @@ def _country_brand_where(country: str, brand: str) -> tuple[str, dict[str, objec
 def api_search_volume_annual(request):
     country = request.query_params.get("country", "all")
     brand = request.query_params.get("brand", "all")
-    where, params = _country_brand_where(country, brand)
+    where, params = _country_brand_where(country, brand, request.user)
     sql = f"""
         SELECT s.platform,
                EXTRACT(YEAR FROM m.month_start) AS year,
@@ -52,7 +58,7 @@ def api_search_volume_annual(request):
 def api_search_volume_monthly(request):
     country = request.query_params.get("country", "all")
     brand = request.query_params.get("brand", "all")
-    where, params = _country_brand_where(country, brand)
+    where, params = _country_brand_where(country, brand, request.user)
     sql = f"""
         SELECT s.platform,
                m.month_start,
@@ -111,10 +117,16 @@ def api_brand_share(request):
         nestle_list = nestle_brands()
 
     params: dict[str, object] = {"nestle": nestle_list}
-    extra = ""
+    conds: list[str] = []
     if country and country.lower() != "all":
-        extra = "AND s.country = @country"
+        conds.append("s.country = @country")
         params["country"] = country
+    scope_sql, scope_params = scope_clauses(
+        request.user, brand_column="s.brand", country_column="s.country"
+    )
+    conds += scope_sql
+    params.update(scope_params)
+    extra = ("AND " + " AND ".join(conds)) if conds else ""
 
     sql = f"""
         WITH vols AS (
@@ -144,10 +156,14 @@ def api_brand_share(request):
 def api_market_share(request):
     country = request.query_params.get("country", "all")
     params: dict[str, object] = {"nestle": nestle_brands()}
-    extra = ""
+    conds: list[str] = []
     if country and country.lower() != "all":
-        extra = "AND country = @country"
+        conds.append("country = @country")
         params["country"] = country
+    scope_sql, scope_params = scope_clauses(request.user)
+    conds += scope_sql
+    params.update(scope_params)
+    extra = ("AND " + " AND ".join(conds)) if conds else ""
 
     sql = f"""
         WITH per_brand AS (

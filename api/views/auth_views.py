@@ -15,10 +15,11 @@ from authlib.integrations.django_client import OAuth
 from authlib.integrations.base_client import OAuthError
 from django.conf import settings
 from django.http import HttpResponseRedirect
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from ..throttling import AuthRateThrottle
 from ..services.users import link_google_sub, lookup_user, provision_owner
 
 logger = logging.getLogger("cim")
@@ -67,13 +68,17 @@ def _to_frontend(path: str = "/", **params: str) -> HttpResponseRedirect:
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
+@throttle_classes([AuthRateThrottle])
 def login(request, provider: str):
     """Start the OAuth flow and remember where to land afterwards."""
+    # Errors bounce back to the page the user came from, not to "/", so a
+    # failed attempt does not cost them their place in the dashboard.
+    next_path = _safe_next(request.query_params.get("next"))
     client = _client(provider)
     if client is None:
-        return _to_frontend(error="provider_not_configured")
+        return _to_frontend(next_path, error="provider_not_configured")
 
-    request.session["post_login_redirect"] = _safe_next(request.query_params.get("next"))
+    request.session["post_login_redirect"] = next_path
     callback_url = (
         settings.CIM_SETTINGS["api_base_url"].rstrip("/") + f"/auth/callback/{provider}"
     )
@@ -81,22 +86,24 @@ def login(request, provider: str):
         return client.authorize_redirect(request, callback_url)
     except Exception:
         logger.exception("Could not start sign-in with %s", provider)
-        return _to_frontend(error="server_error")
+        return _to_frontend(next_path, error="server_error")
 
 
 @api_view(["GET"])
 @permission_classes([AllowAny])
+@throttle_classes([AuthRateThrottle])
 def callback(request, provider: str):
     """Exchange the OAuth code, then open a session for an authorised user."""
+    next_path = _safe_next(request.session.get("post_login_redirect", "/"))
     client = _client(provider)
     if client is None:
-        return _to_frontend(error="provider_not_configured")
+        return _to_frontend(next_path, error="provider_not_configured")
 
     try:
         token = client.authorize_access_token(request)
     except OAuthError as exc:
         logger.warning("OAuth error on callback: %s", exc.error)
-        return _to_frontend(error="oauth_error")
+        return _to_frontend(next_path, error="oauth_error")
 
     userinfo = token.get("userinfo")
     if not userinfo:
@@ -104,20 +111,20 @@ def callback(request, provider: str):
             userinfo = client.userinfo(token=token)
         except Exception:
             logger.exception("Could not read userinfo from %s", provider)
-            return _to_frontend(error="oauth_error")
+            return _to_frontend(next_path, error="oauth_error")
 
     sub = userinfo.get("sub")
     email = (userinfo.get("email") or "").lower() or None
     if not sub or not email:
-        return _to_frontend(error="missing_claims")
+        return _to_frontend(next_path, error="missing_claims")
 
     name = userinfo.get("name")
     record = lookup_user(sub=sub, email=email) or provision_owner(email=email, name=name)
     if record is None:
         logger.info("Rejected sign-in for unauthorised %s", email)
-        return _to_frontend(error="unauthorized")
+        return _to_frontend(next_path, error="unauthorized")
     if not link_google_sub(record, sub):
-        return _to_frontend(error="account_conflict")
+        return _to_frontend(next_path, error="account_conflict")
 
     # New key for the newly-authenticated session: a cookie an attacker
     # planted in the browser before sign-in does not carry over.
@@ -129,11 +136,13 @@ def callback(request, provider: str):
         "name": record.name or name or record.email,
         "role": record.role,
     }
-    return _to_frontend(_safe_next(request.session.pop("post_login_redirect", "/")))
+    request.session.pop("post_login_redirect", None)
+    return _to_frontend(next_path)
 
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
+@throttle_classes([AuthRateThrottle])
 def logout(request):
     request.session.flush()
     return Response({"ok": True})

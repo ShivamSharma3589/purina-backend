@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from ..serializers import ChatRequestSerializer
 from ..services import bigquery as bq
 from ..services.periods import window
+from ..services.scope import scope_clauses
 
 
 SYSTEM_PROMPT = (
@@ -56,7 +57,7 @@ def api_chat(request):
     except ImportError as exc:
         raise _ServiceUnavailable("anthropic package missing") from exc
 
-    context_str = _build_context(data["period"], data["filters"])
+    context_str = _build_context(data["period"], data["filters"], request.user)
     client = anthropic.Anthropic(api_key=cfg["anthropic_api_key"])
 
     try:
@@ -74,8 +75,8 @@ def api_chat(request):
         raise _BadGateway(f"AI error: {exc}") from exc
 
 
-def _build_context(period: int, filters: dict[str, list[str]]) -> str:
-    signals = _chat_signals(period, filters)
+def _build_context(period: int, filters: dict[str, list[str]], user) -> str:
+    signals = _chat_signals(period, filters, user)
     if not signals:
         return "No signals available for the current filters."
 
@@ -139,7 +140,7 @@ def _build_context(period: int, filters: dict[str, list[str]]) -> str:
     }, indent=2, default=str)
 
 
-def _chat_signals(period: int, filters: dict[str, list[str]]) -> list[dict]:
+def _chat_signals(period: int, filters: dict[str, list[str]], user) -> list[dict]:
     current_from, prior_from = window(period)
     params: dict[str, object] = {
         "current_from": current_from,
@@ -155,6 +156,11 @@ def _chat_signals(period: int, filters: dict[str, list[str]]) -> list[dict]:
         if values:
             where.append(f"s.{column} IN UNNEST(@{key})")
             params[key] = values
+    scope_sql, scope_params = scope_clauses(
+        user, brand_column="s.brand", country_column="s.country"
+    )
+    where += scope_sql
+    params.update(scope_params)
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
     sql = f"""

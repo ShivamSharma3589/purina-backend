@@ -7,6 +7,7 @@ from rest_framework.response import Response
 from ..cache import cached
 from ..services import bigquery as bq
 from ..services.periods import clamp_int, window
+from ..services.scope import scope_clauses
 
 _FILTER_COLUMNS = {
     "platform": "platform",
@@ -40,7 +41,13 @@ def api_signals(request):
         if value:
             where_parts.append(f"s.{column} = @{query_key}")
             params[query_key] = value
+    scope_sql, scope_params = scope_clauses(
+        request.user, brand_column="s.brand", country_column="s.country"
+    )
+    where_parts += scope_sql
+    params.update(scope_params)
     where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+
 
     # The sparkline always covers at least 12 months, whatever the window.
     trend_cte = ""

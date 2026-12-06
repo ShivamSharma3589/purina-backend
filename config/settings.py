@@ -82,6 +82,9 @@ SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 SESSION_COOKIE_SECURE = IS_PRODUCTION
 SESSION_COOKIE_AGE = int(os.environ.get("SESSION_MAX_AGE_SECONDS", 8 * 60 * 60))
+# Sliding window: every request rewrites the expiry, so an active user is
+# not signed out mid-session. Idle sessions still die after SESSION_COOKIE_AGE.
+SESSION_SAVE_EVERY_REQUEST = True
 
 
 # Sign-in goes through the BFF OAuth flow, never django.contrib.auth.
@@ -110,6 +113,9 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "api.authentication.SessionAuthentication",
     ],
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": os.environ.get("AUTH_RATE_LIMIT", "30/min")
+    },
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
